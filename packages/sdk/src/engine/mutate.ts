@@ -66,6 +66,7 @@ import {
   patchRemove,
 } from "./patches.js";
 import { upsertCssRule } from "./cssWriter.js";
+import { cascadeRemoveAnimations } from "./gsapCascade.js";
 import { hfIdsOf, mintHfId, EXCLUDED_TAGS, isNonContentElement } from "@hyperframes/core/hf-ids";
 import { EDIT_BASE_X_ATTR, EDIT_BASE_Y_ATTR } from "@hyperframes/core/runtime/position-edits";
 import { readClipTiming, writeClipTiming } from "@hyperframes/core/composition-contract";
@@ -80,7 +81,6 @@ import {
   addAnimationWithKeyframesToScript,
   updateAnimationInScript,
   removeAnimationFromScript,
-  editAnimationsInScript,
   removePropertyFromAnimation,
   addKeyframeToScript,
   removeKeyframeFromScript,
@@ -818,6 +818,20 @@ function resolveRemovable(
   return el && !holdsCompositionRoot(document, el, externalRefs) ? el : null;
 }
 
+function recordRemovedSelectors(
+  removedByScript: Map<string, { edit: ScriptEdit; selectors: Set<string> }>,
+  edit: ScriptEdit | null,
+  subtreeSelectors: readonly string[],
+): void {
+  if (!edit || subtreeSelectors.length === 0) return;
+  let bucket = removedByScript.get(edit.slot.path);
+  if (!bucket) {
+    bucket = { edit, selectors: new Set() };
+    removedByScript.set(edit.slot.path, bucket);
+  }
+  for (const selector of subtreeSelectors) bucket.selectors.add(selector);
+}
+
 function handleRemoveElement(
   parsed: ParsedDocument,
   ids: HfId[],
@@ -825,6 +839,7 @@ function handleRemoveElement(
 ): MutationResult {
   const result: MutationResult = { forward: [], inverse: [] };
   const scripts = scriptEdits(parsed);
+  const removedByScript = new Map<string, { edit: ScriptEdit; selectors: Set<string> }>();
 
   for (const id of ids) {
     const el = resolveRemovable(parsed.document, id, externalRefs);
@@ -834,20 +849,19 @@ function handleRemoveElement(
     const parentId = parentEl ? scopedIdForElement(parentEl) : null;
     const siblingIndex = getSiblingIndex(el);
     const html = el.outerHTML;
-
-    // Collect all bare hf-ids in the subtree BEFORE removal so GSAP cascade
-    // removes animations targeting any sub-composition element, not just the host.
-    const subtreeIds = collectSubtreeHfIds(el);
+    const subtreeSelectors = collectSubtreeSelectors(el);
 
     el.remove();
 
     const path = elementPath(id);
     result.forward.push(patchRemove(path));
     result.inverse.push(patchAdd(path, { html, parentId, siblingIndex }));
+    recordRemovedSelectors(removedByScript, edit, subtreeSelectors);
+  }
 
-    if (edit) {
-      edit.after = cascadeRemoveAnimations(edit.after, subtreeIds);
-    }
+  for (const { edit, selectors } of removedByScript.values()) {
+    dropSurvivingSelectors(parsed.document, edit.slot.path, selectors);
+    if (selectors.size > 0) edit.after = cascadeRemoveAnimations(edit.after, selectors);
   }
 
   scripts.flush(result);
@@ -1270,40 +1284,51 @@ function handleRemoveVariableDeclaration(parsed: ParsedDocument, id: string): Mu
 
 // ─── GSAP selector helpers ───────────────────────────────────────────────────
 
-function selectorsForId(id: HfId): string[] {
-  return [`[data-hf-id="${id}"]`, `[data-hf-id='${id}']`, `#${id}`];
-}
+const SIMPLE_CSS_ID_RE = /^[^\s.#,>+~:[\]()'"\\]+$/;
 
-// v1 limitation: selectorsForId uses bare-id matching across the whole script, so a
-// selector targeting "hf-leaf" will cascade-remove animations for both "hf-parent/hf-leaf"
-// and any other element whose scoped or bare id matches "hf-leaf". Acceptable for typical
-// single-comp use; sub-composition authors with leaf-id collisions should use
-// fully-qualified selectors.
-
-/** Collect all bare data-hf-id values from el and all its descendants. */
-function collectSubtreeHfIds(el: Element): string[] {
-  const ids: string[] = [];
-  const own = el.getAttribute("data-hf-id");
-  if (own) ids.push(own);
-  for (const child of querySelectorAllDeep(el, "[data-hf-id]")) {
-    const id = child.getAttribute("data-hf-id");
-    if (id) ids.push(id);
+function elementSelectors(el: Element): string[] {
+  const selectors: string[] = [];
+  const domId = el.getAttribute("id");
+  const hfId = el.getAttribute("data-hf-id");
+  if (domId) {
+    const escapedDouble = escapeHfId(domId);
+    const escapedSingle = domId.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    selectors.push(`[id="${escapedDouble}"]`, `[id='${escapedSingle}']`);
+    if (SIMPLE_CSS_ID_RE.test(domId)) selectors.push(`#${domId}`);
   }
-  return ids;
+  if (hfId) {
+    const escapedDouble = escapeHfId(hfId);
+    const escapedSingle = hfId.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    selectors.push(`[data-hf-id="${escapedDouble}"]`, `[data-hf-id='${escapedSingle}']`);
+    if (SIMPLE_CSS_ID_RE.test(hfId)) selectors.push(`#${hfId}`);
+  }
+  return selectors;
 }
 
-function cascadeRemoveAnimations(script: string, ids: HfId[]): string {
-  const selectors = new Set(ids.flatMap(selectorsForId));
-  let current = script;
-  for (;;) {
-    const located = parseGsapScriptAcornForWrite(current)?.located ?? [];
-    const remove = located
-      .filter(({ animation }) => selectors.has(animation.targetSelector))
-      .map(({ id }) => id);
-    const next = editAnimationsInScript(current, { remove });
-    // Two tweens can share an id, and an id names only the first: look again until nothing goes.
-    if (next === current) return current;
-    current = next;
+function collectSubtreeSelectors(el: Element): string[] {
+  const selectors = elementSelectors(el);
+  for (const child of querySelectorAllDeep(el, "[data-hf-id], [id]")) {
+    selectors.push(...elementSelectors(child));
+  }
+  return selectors;
+}
+
+function dropSurvivingSelectors(
+  document: Document,
+  slotPath: string,
+  candidates: Set<string>,
+): void {
+  const body = (document as Document & { body?: Element | null }).body ?? null;
+  const elements = [
+    ...(body ? [body] : []),
+    ...querySelectorAllDeep(document, "[data-hf-id], [id]"),
+  ];
+  for (const el of elements) {
+    const selectors = elementSelectors(el);
+    if (!selectors.some((s) => candidates.has(s))) continue;
+    if (gsapScriptFor(document, el).path !== slotPath) continue;
+    for (const s of selectors) candidates.delete(s);
+    if (candidates.size === 0) return;
   }
 }
 
@@ -1454,9 +1479,8 @@ function scriptEdits(parsed: ParsedDocument) {
 
 // ─── Phase 3b handlers ───────────────────────────────────────────────────────
 
-// Build the GSAP target selector for an add op. The SDK's whole element↔tween
-// attribution is data-hf-id based (selectorsForId, cascadeRemoveAnimations,
-// buildAnimationIdMap), so ALWAYS emit the canonical [data-hf-id="…"] form.
+// Build the GSAP target selector for an add op. New SDK tweens always emit the
+// canonical [data-hf-id="…"] form.
 //
 // Resolve the target first: a normal element resolves to itself (hf-id ==
 // target). A sub-composition ROOT addressed by its composition id resolves —

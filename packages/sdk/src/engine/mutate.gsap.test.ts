@@ -6,6 +6,8 @@
  */
 
 import { describe, it, expect } from "vitest";
+import { parseGsapScriptAcorn } from "@hyperframes/core/gsap-parser-acorn";
+import { openComposition } from "../index.js";
 import { parseMutable } from "./model.js";
 import { applyOp, validateOp } from "./mutate.js";
 import { applyPatchesToDocument } from "./apply-patches.js";
@@ -953,6 +955,236 @@ window.__timelines["t"] = tl;</script>
       'tl.to("#hf-keep", { x: 3 }, 1);',
       'window.__timelines["t"] = tl;',
     ]);
+  });
+
+  function extractScript(html: string): string {
+    return /<script>([\s\S]*?)<\/script>/i.exec(html)?.[1] ?? "";
+  }
+
+  function startOf(html: string, selector: string): number | undefined {
+    return parseGsapScriptAcorn(extractScript(html)).animations.find(
+      (a) => a.targetSelector === selector,
+    )?.resolvedStart;
+  }
+
+  it("removes a DOM-id tween when later animations have explicit start times", async () => {
+    const film = `<div data-hf-id="hf-root" data-composition-id="main">
+  <h1 id="title" data-hf-id="hf-t">Title</h1>
+  <p id="sub" data-hf-id="hf-s">Sub</p>
+</div>
+<script>const tl = gsap.timeline({ paused: true });
+tl.from("#title", { opacity: 0, duration: 1 }, 0);
+tl.from("#sub", { opacity: 0, duration: 1 }, 1);
+window.__timelines = { main: tl };</script>`;
+
+    const comp = await openComposition(film);
+    comp.removeElement("hf-t");
+    const serialized = comp.serialize();
+    expect(serialized).not.toContain('id="title"');
+    expect(serialized).not.toContain("#title");
+    expect(startOf(serialized, "#sub")).toBe(1);
+
+    comp.undo();
+    expect(comp.serialize()).toContain('id="title"');
+    expect(comp.serialize()).toContain("#title");
+  });
+
+  it("keeps a DOM-id tween when removing it would shift a consecutive implicit tween", async () => {
+    const film = `<div data-hf-id="hf-root" data-composition-id="main">
+  <h1 id="title" data-hf-id="hf-t">Title</h1>
+  <p id="sub" data-hf-id="hf-s">Sub</p>
+</div>
+<script>const tl = gsap.timeline({ paused: true });
+tl.from("#title", { opacity: 0, duration: 1 });
+tl.from("#sub", { opacity: 0, duration: 1 });
+window.__timelines = { main: tl };</script>`;
+
+    const comp = await openComposition(film);
+    comp.removeElement("hf-t");
+    const serialized = comp.serialize();
+    expect(serialized).not.toContain('id="title"');
+    expect(serialized).toContain("#title");
+    expect(startOf(serialized, "#sub")).toBe(1);
+  });
+
+  it("keeps a DOM-id tween while a surviving element shares that id, and removes it when all go", async () => {
+    const film = `<div data-hf-id="hf-root" data-composition-id="main">
+  <h1 id="title" data-hf-id="hf-t1">First</h1>
+  <h2 id="title" data-hf-id="hf-t2">Second</h2>
+</div>
+<script>const tl = gsap.timeline({ paused: true });
+tl.from("#title", { opacity: 0, duration: 1 }, 0);
+window.__timelines = { main: tl };</script>`;
+
+    const comp = await openComposition(film);
+    comp.removeElement("hf-t1");
+    expect(comp.serialize()).toContain("#title");
+
+    comp.removeElement("hf-t2");
+    expect(comp.serialize()).not.toContain("#title");
+
+    const batch = await openComposition(film);
+    batch.dispatch({ type: "removeElement", target: ["hf-t1", "hf-t2"] });
+    expect(batch.serialize()).not.toContain("#title");
+  });
+
+  it("keeps multi-target tweens that still target a surviving element", async () => {
+    const film = `<div data-hf-id="hf-root" data-composition-id="main">
+  <h1 id="title" data-hf-id="hf-t">Title</h1>
+  <p id="sub" data-hf-id="hf-s">Sub</p>
+</div>
+<script>const tl = gsap.timeline({ paused: true });
+tl.from("#title, #sub", { opacity: 0, duration: 1 }, 0);
+tl.to(["#title", "#sub"], { y: 10, duration: 1 }, 1);
+window.__timelines = { main: tl };</script>`;
+
+    const comp = await openComposition(film);
+    comp.removeElement("hf-t");
+    const script = extractScript(comp.serialize());
+    expect(script).toContain("#title, #sub");
+    expect(script).toContain('["#title", "#sub"]');
+  });
+
+  it("preserves timing across relative positions, labels, child timelines, and mixed scripts", async () => {
+    const wrap = (script: string) => `<div data-hf-id="hf-root" data-composition-id="main">
+  <h1 id="title" data-hf-id="hf-t">Title</h1>
+  <p id="mid" data-hf-id="hf-m">Mid</p>
+  <p id="sub" data-hf-id="hf-s">Sub</p>
+</div>
+<script>${script}</script>`;
+
+    // Relative "<" directly after #title must keep #title.
+    const recentBlocked = await openComposition(
+      wrap(`const tl = gsap.timeline({ paused: true });
+tl.from("#title", { opacity: 0, duration: 1 }, 2);
+tl.from("#sub", { opacity: 0, duration: 1 }, "<");
+window.__timelines = { main: tl };`),
+    );
+    recentBlocked.removeElement("hf-t");
+    expect(extractScript(recentBlocked.serialize())).toContain("#title");
+    expect(startOf(recentBlocked.serialize(), "#sub")).toBe(2);
+
+    // Relative "<" after an explicit surviving #mid lets #title be removed.
+    const recentSafe = await openComposition(
+      wrap(`const tl = gsap.timeline({ paused: true });
+tl.from("#title", { opacity: 0, duration: 1 }, 0);
+tl.from("#mid", { opacity: 0, duration: 1 }, 2);
+tl.from("#sub", { opacity: 0, duration: 1 }, "<");
+window.__timelines = { main: tl };`),
+    );
+    recentSafe.removeElement("hf-t");
+    expect(extractScript(recentSafe.serialize())).not.toContain("#title");
+    expect(startOf(recentSafe.serialize(), "#sub")).toBe(2);
+
+    // Unpinned addLabel after #title keeps #title; explicit numeric labels let #title go.
+    const unpinnedLabel = await openComposition(
+      wrap(`const tl = gsap.timeline({ paused: true });
+tl.from("#title", { opacity: 0, duration: 1 }, 0);
+tl.addLabel("mid");
+tl.from("#sub", { opacity: 0, duration: 1 }, "mid");
+window.__timelines = { main: tl };`),
+    );
+    unpinnedLabel.removeElement("hf-t");
+    expect(extractScript(unpinnedLabel.serialize())).toContain("#title");
+    expect(startOf(unpinnedLabel.serialize(), "#sub")).toBe(1);
+
+    const pinnedLabel = await openComposition(
+      wrap(`const tl = gsap.timeline({ paused: true });
+tl.addLabel("intro", 0);
+tl.addLabel("body", 1);
+tl.from("#title", { opacity: 0, duration: 1 }, "intro");
+tl.from("#sub", { opacity: 0, duration: 1 }, "body");
+window.__timelines = { main: tl };`),
+    );
+    pinnedLabel.removeElement("hf-t");
+    expect(extractScript(pinnedLabel.serialize())).not.toContain("#title");
+    expect(startOf(pinnedLabel.serialize(), "#sub")).toBe(1);
+
+    // Unpinned tl.add(child) keeps #title; pinned tl.add(child, 1) lets #title go.
+    const unpinnedChild = await openComposition(
+      wrap(`const tl = gsap.timeline({ paused: true });
+tl.from("#title", { opacity: 0, duration: 1 }, 0);
+const child = gsap.timeline();
+child.from("#sub", { opacity: 0, duration: 1 }, 0);
+tl.add(child);
+window.__timelines = { main: tl };`),
+    );
+    unpinnedChild.removeElement("hf-t");
+    expect(extractScript(unpinnedChild.serialize())).toContain("#title");
+
+    const pinnedChild = await openComposition(
+      wrap(`const tl = gsap.timeline({ paused: true });
+tl.from("#title", { opacity: 0, duration: 1 }, 0);
+const child = gsap.timeline();
+child.from("#sub", { opacity: 0, duration: 1 }, 0);
+tl.add(child, 1);
+window.__timelines = { main: tl };`),
+    );
+    pinnedChild.removeElement("hf-t");
+    expect(extractScript(pinnedChild.serialize())).not.toContain("#title");
+
+    // Mixed script: keeps the spacing tween before implicit #sub, strips the trailing one.
+    const mixed = await openComposition(
+      wrap(`const tl = gsap.timeline({ paused: true });
+gsap.set("#title", { y: 20 });
+tl.from("#title", { opacity: 0, duration: 1 });
+tl.from("#sub", { opacity: 0, duration: 1 });
+tl.to("#title", { opacity: 0, duration: 0.5 }, 3);
+window.__timelines = { main: tl };`),
+    );
+    mixed.removeElement("hf-t");
+    const mixedScript = extractScript(mixed.serialize());
+    expect(mixedScript).not.toContain("y: 20");
+    expect(mixedScript).not.toContain("duration: 0.5");
+    expect(mixedScript).toContain('tl.from("#title"');
+    expect(startOf(mixed.serialize(), "#sub")).toBe(1);
+
+    // Auto-created label on removed #title reused by #sub must keep #title.
+    const autoLabel = await openComposition(
+      wrap(`const tl = gsap.timeline({ paused: true });
+tl.from("#mid", { opacity: 0, duration: 1 }, 0);
+tl.from("#title", { opacity: 0, duration: 1 }, "go");
+tl.to("#mid", { x: 10, duration: 3 }, 0);
+tl.from("#sub", { opacity: 0, duration: 1 }, "go");
+window.__timelines = { main: tl };`),
+    );
+    autoLabel.removeElement("hf-t");
+    expect(extractScript(autoLabel.serialize())).toContain("#title");
+    expect(startOf(autoLabel.serialize(), "#sub")).toBe(1);
+
+    // Repeating #title before implicit #sub cannot be assumed dominated by shorter #mid.
+    const repeating = await openComposition(
+      wrap(`const tl = gsap.timeline({ paused: true });
+tl.from("#mid", { opacity: 0, duration: 2 }, 0);
+tl.from("#title", { opacity: 0, duration: 1, repeat: 4 }, 0);
+tl.from("#sub", { opacity: 0, duration: 1 });
+window.__timelines = { main: tl };`),
+    );
+    repeating.removeElement("hf-t");
+    expect(extractScript(repeating.serialize())).toContain("#title");
+  });
+
+  it("removes top-level DOM-id tween even when a sub-composition with its own script uses the same id", async () => {
+    const film = `<div data-hf-id="hf-root" data-composition-id="main">
+  <h1 id="title" data-hf-id="hf-t">Main Title</h1>
+  <div data-hf-id="hf-scene" data-composition-id="scene">
+    <h1 id="title" data-hf-id="hf-st">Scene Title</h1>
+    <script>const tl = gsap.timeline({ paused: true });
+tl.from("#title", { opacity: 0, duration: 1 }, 0);
+window.__timelines = { scene: tl };</script>
+  </div>
+  <script>const tl = gsap.timeline({ paused: true });
+tl.from("#title", { opacity: 0, duration: 1 }, 0);
+window.__timelines = { main: tl };</script>
+</div>`;
+
+    const comp = await openComposition(film);
+    comp.removeElement("hf-t");
+    const serialized = comp.serialize();
+    const scripts = [...serialized.matchAll(/<script>([\s\S]*?)<\/script>/gi)].map((m) => m[1]!);
+    expect(scripts).toHaveLength(2);
+    expect(scripts[0]).toContain("#title");
+    expect(scripts[1]).not.toContain("#title");
   });
 });
 
