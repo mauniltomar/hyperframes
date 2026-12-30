@@ -631,6 +631,17 @@ function buildScopedRuntimeInstallerExpression(): string {
     }
     return __hfTimelineRegistryProxy;
   };
+  var __hfKeepMountedTimelines = function(next, current) {
+    var own = next[__hfCompId];
+    if (__hfCompId !== __hfTimelineCompId && own !== undefined && own !== current[__hfCompId]) {
+      next[__hfTimelineCompId] = own;
+      if (current[__hfCompId] !== undefined) next[__hfCompId] = current[__hfCompId];
+    }
+    Object.keys(current).forEach(function(id) {
+      if (next[id] === undefined) next[id] = current[id];
+    });
+    return next;
+  };
   var __hfBaseHyperframes = window.__hyperframes;
   var __hfScopedHyperframes = ${SCOPED_HYPERFRAMES_EXPRESSION};
   var __hfScopedWindow = typeof Proxy === "function"
@@ -646,7 +657,7 @@ function buildScopedRuntimeInstallerExpression(): string {
         set: function(target, prop, value) {
           if (prop === "__timelines") {
             if (value === __hfTimelineRegistryProxy) return true;
-            target.__timelines = value || {};
+            target.__timelines = __hfKeepMountedTimelines(value || {}, target.__timelines || {});
             __hfTimelineRegistryProxy = null;
             return true;
           }

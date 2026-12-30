@@ -1663,6 +1663,48 @@ describe("wrapScopedCompositionScript — authored source delimiters", () => {
   });
 });
 
+describe("wrapScopedCompositionScript — timeline registry assignment", () => {
+  function registryAfter(script: string, mountedAs: string, registry: Record<string, string>) {
+    const dom = new JSDOM(`<div data-composition-id="${mountedAs}"></div>`, {
+      runScripts: "outside-only",
+    });
+    dom.window.eval(`window.__timelines = ${JSON.stringify(registry)};`);
+    dom.window.eval(
+      wrapScopedCompositionScript(
+        script,
+        "card",
+        undefined,
+        `[data-composition-id="${mountedAs}"]`,
+        mountedAs,
+      ),
+    );
+    return JSON.parse(dom.window.eval("JSON.stringify(window.__timelines)"));
+  }
+
+  it.each([
+    ["an object literal", `window.__timelines = { card: "own" };`],
+    ["an empty reset", `window.__timelines = {}; window.__timelines.card = "own";`],
+    ["a spread", `window.__timelines = { ...window.__timelines, card: "own" };`],
+    [
+      "repeated spreads",
+      `window.__timelines = { ...window.__timelines, card: "old" };
+       window.__timelines = { ...window.__timelines, card: "own" };`,
+    ],
+  ])("keeps the timelines of the host and other mounts after %s", (_, script) => {
+    expect(registryAfter(script, "card", { main: "host" })).toEqual({ main: "host", card: "own" });
+    expect(registryAfter(script, "card__hf2", { main: "host", card: "first" })).toEqual({
+      main: "host",
+      card: "first",
+      card__hf2: "own",
+    });
+  });
+
+  it("registers a timeline written through a kept reference", () => {
+    const script = `const registry = window.__timelines = {}; registry.card = "own";`;
+    expect(registryAfter(script, "card", { main: "host" })).toEqual({ main: "host", card: "own" });
+  });
+});
+
 // fails without the fix: the scope went to String.replace as the replacement, so $' and $` in an id expanded.
 it.each(["a$'b", "a$`b", "a$&b"])(
   "scopes the id %s exactly as a plain id, its $ kept as text",
